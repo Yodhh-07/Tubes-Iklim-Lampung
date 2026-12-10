@@ -1,267 +1,608 @@
-import json
+
+import streamlit as st
+import pandas as pd
+import numpy as np
+import requests
+import folium
+import plotly.express as px
+
+from streamlit_folium import st_folium
+from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.metrics import silhouette_score
 import re
 import unicodedata
-from pathlib import Path
 
-import folium
-import numpy as np
-import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
-import streamlit as st
-from folium.features import GeoJsonTooltip
-from sklearn.cluster import KMeans
-from sklearn.metrics import silhouette_score
-from sklearn.preprocessing import StandardScaler
-from streamlit_folium import st_folium
 
-st.set_page_config(page_title="Analisis Iklim Lampung", page_icon="🌦️", layout="wide")
+# =====================================================
+# KONFIGURASI HALAMAN
+# =====================================================
 
-# Palet konsisten untuk cluster
-COLORS = {0: "#2563EB", 1: "#16A34A", 2: "#D97706"}
-FEATURES = [
-    "Total_Curah_Hujan_mm",
-    "Rata_Rata_Curah_Hujan_Harian_mm",
-    "Rata_Rata_Kelembapan_Persen",
-    "Rata_Rata_Suhu_Celcius",
-]
-LABELS = {
-    "Total_Curah_Hujan_mm": "Total curah hujan (mm)",
-    "Rata_Rata_Curah_Hujan_Harian_mm": "Curah hujan harian (mm)",
-    "Rata_Rata_Kelembapan_Persen": "Kelembapan (%)",
-    "Rata_Rata_Suhu_Celcius": "Suhu (°C)",
-}
-
-def normalize_name(value):
-    value = str(value).strip().lower()
-    value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
-    value = re.sub(r"\b(kabupaten|kab\.|kota|administrasi)\b", "", value)
-    value = re.sub(r"[^a-z0-9]+", "", value)
-    return value
-
-def read_csv(uploaded):
-    if uploaded is not None:
-        return pd.read_csv(uploaded)
-    default_path = Path(__file__).parent / "Data_Iklim_Bulanan_Lampung_2024_2025.csv"
-    if default_path.exists():
-        return pd.read_csv(default_path)
-    return None
-
-def explain_cluster(row, overall):
-    comparisons = []
-    for col in FEATURES:
-        delta = row[col] - overall[col]
-        pct = (delta / overall[col] * 100) if overall[col] else 0
-        direction = "lebih tinggi" if delta > 0 else "lebih rendah" if delta < 0 else "hampir sama"
-        comparisons.append(f"{LABELS[col]} {direction} sekitar {abs(pct):.1f}% dari rata-rata seluruh wilayah")
-    return "; ".join(comparisons) + "."
-
-st.title("Analisis Pengelompokan Iklim dan Cuaca Provinsi Lampung")
-st.caption("Tugas Besar Pemrograman • Metode K-Means Clustering • Periode data 2024–2025")
-st.markdown(
-    "Aplikasi ini mengelompokkan kabupaten/kota berdasarkan karakteristik curah hujan, "
-    "kelembapan, dan suhu. Hasil cluster dihitung dari data yang dimuat, bukan ditentukan manual."
+st.set_page_config(
+    page_title="K-Means Clustering Iklim Lampung",
+    page_icon="🌦️",
+    layout="wide"
 )
 
-with st.sidebar:
-    st.header("Pengaturan data")
-    uploaded_csv = st.file_uploader("Unggah dataset CSV", type=["csv"])
-    st.markdown("---")
-    st.subheader("Peta polygon")
-    geojson_file = st.file_uploader("Unggah GeoJSON batas kabupaten/kota Lampung", type=["geojson", "json"])
-    st.caption("GeoJSON diperlukan agar peta dapat mewarnai batas wilayah. Pastikan mencakup 15 kabupaten/kota di Lampung.")
-    st.markdown("---")
-    st.subheader("Metode")
-    st.info("Jumlah cluster ditetapkan K = 3 sesuai rancangan kelompok.")
-    st.caption("Fitur numerik distandardisasi dengan StandardScaler sebelum K-Means.")
+st.title("Analisis Iklim dan Cuaca Kabupaten/Kota Lampung")
+st.caption(
+    "Aplikasi analisis data menggunakan metode K-Means Clustering"
+)
 
-df = read_csv(uploaded_csv)
-if df is None:
-    st.error("Dataset CSV belum ditemukan. Unggah file CSV melalui sidebar.")
+
+# =====================================================
+# DAFTAR GEOJSON KABUPATEN/KOTA LAMPUNG
+# Kode wilayah Kemendagri
+# =====================================================
+
+WILAYAH_LAMPUNG = {
+    "18.01": "Lampung Selatan",
+    "18.02": "Lampung Tengah",
+    "18.03": "Lampung Utara",
+    "18.04": "Lampung Barat",
+    "18.05": "Tulang Bawang",
+    "18.06": "Tanggamus",
+    "18.07": "Lampung Timur",
+    "18.08": "Way Kanan",
+    "18.09": "Pesawaran",
+    "18.10": "Pringsewu",
+    "18.11": "Mesuji",
+    "18.12": "Tulang Bawang Barat",
+    "18.13": "Pesisir Barat",
+    "18.71": "Bandar Lampung",
+    "18.72": "Metro"
+}
+
+
+# =====================================================
+# FUNGSI NORMALISASI NAMA WILAYAH
+# =====================================================
+
+def normalisasi_nama(nama):
+    nama = str(nama).lower().strip()
+
+    nama = unicodedata.normalize("NFKD", nama)
+    nama = "".join(
+        c for c in nama
+        if not unicodedata.combining(c)
+    )
+
+    nama = re.sub(r"^(kabupaten|kab\.?|kota)\s*", "", nama)
+    nama = re.sub(r"[^a-z0-9]", "", nama)
+
+    return nama
+
+
+# =====================================================
+# MENGAMBIL GEOJSON OTOMATIS
+# =====================================================
+
+@st.cache_data(show_spinner=False)
+def ambil_geojson():
+
+    semua_fitur = []
+
+    for kode, nama in WILAYAH_LAMPUNG.items():
+
+        url = (
+            "https://cdn.apiindonesia.id/api/v1/"
+            f"wilayah-boundary/{kode}"
+        )
+
+        response = requests.get(url, timeout=30)
+        response.raise_for_status()
+
+        data = response.json()
+
+        for fitur in data.get("features", []):
+
+            properti = fitur.get("properties", {})
+
+            properti["nama_wilayah_aplikasi"] = nama
+            properti["kode_wilayah"] = kode
+
+            semua_fitur.append(fitur)
+
+    return {
+        "type": "FeatureCollection",
+        "features": semua_fitur
+    }
+
+
+# =====================================================
+# MEMBACA FILE PENGGUNA
+# =====================================================
+
+st.sidebar.header("Pengaturan Analisis")
+
+file_upload = st.sidebar.file_uploader(
+    "Upload data CSV atau Excel",
+    type=["csv", "xlsx"]
+)
+
+if file_upload is None:
+
+    st.info(
+        "Silakan unggah file CSV atau Excel untuk memulai "
+        "analisis K-Means Clustering."
+    )
+
+    st.markdown("""
+    **Ketentuan data:**
+    - Harus memiliki kolom nama kabupaten/kota.
+    - Harus memiliki minimal dua kolom numerik.
+    - Setiap baris mewakili satu pengamatan.
+    - Jika terdapat beberapa bulan untuk satu wilayah,
+      data numerik akan dirata-ratakan per wilayah.
+    """)
+
     st.stop()
 
-required = ["Kabupaten_Kota", "Tahun", "Bulan"] + FEATURES
-missing = [c for c in required if c not in df.columns]
-if missing:
-    st.error("Kolom berikut tidak ditemukan: " + ", ".join(missing))
+
+try:
+
+    if file_upload.name.endswith(".csv"):
+        df = pd.read_csv(file_upload)
+    else:
+        df = pd.read_excel(file_upload)
+
+except Exception as e:
+
+    st.error(f"Gagal membaca file: {e}")
     st.stop()
 
-for col in FEATURES:
-    df[col] = pd.to_numeric(df[col], errors="coerce")
-df = df.dropna(subset=["Kabupaten_Kota"] + FEATURES).copy()
-df["Kabupaten_Kota"] = df["Kabupaten_Kota"].astype(str).str.strip()
+
 if df.empty:
-    st.error("Tidak ada baris data valid setelah pemeriksaan kolom numerik.")
+    st.error("File yang diunggah tidak memiliki data.")
     st.stop()
 
-# Agregasi: satu baris per kabupaten/kota, rata-rata seluruh bulan dan tahun
-agg = df.groupby("Kabupaten_Kota", as_index=False)[FEATURES].mean()
-if len(agg) < 3:
-    st.error("K-Means dengan K=3 membutuhkan sedikitnya tiga wilayah.")
+
+st.subheader("Pratinjau Data")
+st.dataframe(df.head(10), use_container_width=True)
+
+st.write(
+    f"Jumlah baris: **{len(df)}** | "
+    f"Jumlah kolom: **{len(df.columns)}**"
+)
+
+
+# =====================================================
+# PEMILIHAN KOLOM
+# =====================================================
+
+st.sidebar.subheader("Pengaturan Kolom")
+
+kolom_wilayah = st.sidebar.selectbox(
+    "Pilih kolom kabupaten/kota",
+    options=df.columns
+)
+
+kolom_numerik = df.select_dtypes(
+    include=np.number
+).columns.tolist()
+
+if len(kolom_numerik) < 2:
+
+    st.error(
+        "Data harus memiliki minimal dua kolom numerik "
+        "untuk proses clustering."
+    )
     st.stop()
+
+
+fitur_default = kolom_numerik[:min(4, len(kolom_numerik))]
+
+fitur = st.sidebar.multiselect(
+    "Pilih variabel untuk K-Means",
+    options=kolom_numerik,
+    default=fitur_default
+)
+
+if len(fitur) < 2:
+
+    st.warning("Pilih minimal dua variabel numerik.")
+    st.stop()
+
+
+jumlah_cluster = st.sidebar.slider(
+    "Jumlah cluster (K)",
+    min_value=2,
+    max_value=8,
+    value=3
+)
+
+
+# =====================================================
+# PENGOLAHAN DATA
+# =====================================================
+
+data = df[[kolom_wilayah] + fitur].copy()
+
+data[kolom_wilayah] = data[kolom_wilayah].astype(str).str.strip()
+
+for kolom in fitur:
+    data[kolom] = pd.to_numeric(
+        data[kolom],
+        errors="coerce"
+    )
+
+data = data.replace([np.inf, -np.inf], np.nan)
+data = data.dropna(subset=[kolom_wilayah] + fitur)
+
+if data.empty:
+    st.error("Tidak ada baris data valid setelah pembersihan.")
+    st.stop()
+
+
+# Satu baris hasil analisis untuk setiap kabupaten/kota.
+# Jika file berisi data bulanan, nilai dirata-ratakan.
+
+data_wilayah = (
+    data.groupby(kolom_wilayah)[fitur]
+    .mean()
+    .reset_index()
+)
+
+data_wilayah["nama_normalisasi"] = (
+    data_wilayah[kolom_wilayah].apply(normalisasi_nama)
+)
+
+if len(data_wilayah) <= jumlah_cluster:
+
+    st.error(
+        "Jumlah wilayah unik harus lebih banyak "
+        "daripada jumlah cluster."
+    )
+    st.stop()
+
+
+# =====================================================
+# PROSES K-MEANS
+# =====================================================
+
+X = data_wilayah[fitur].values
 
 scaler = StandardScaler()
-X = scaler.fit_transform(agg[FEATURES])
-model = KMeans(n_clusters=3, random_state=42, n_init=20)
-agg["Cluster"] = model.fit_predict(X)
-sil = silhouette_score(X, agg["Cluster"]) if agg["Cluster"].nunique() > 1 else np.nan
+X_scaled = scaler.fit_transform(X)
 
-# Ringkasan cluster dan profil centroid dalam satuan asli
-profile = agg.groupby("Cluster")[FEATURES].mean().sort_index()
-overall = agg[FEATURES].mean()
-counts = agg["Cluster"].value_counts().sort_index()
+kmeans = KMeans(
+    n_clusters=jumlah_cluster,
+    random_state=42,
+    n_init=20
+)
 
-# Beri nama profil berdasarkan urutan total curah hujan; nomor cluster tetap label algoritma.
-rain_order = profile["Total_Curah_Hujan_mm"].sort_values().index.tolist()
-profile_names = {}
-name_by_rank = ["Curah hujan relatif rendah", "Curah hujan relatif sedang", "Curah hujan relatif tinggi"]
-for rank, cluster_id in enumerate(rain_order):
-    profile_names[int(cluster_id)] = name_by_rank[rank]
-agg["Profil"] = agg["Cluster"].map(profile_names)
-agg["Warna"] = agg["Cluster"].map(COLORS)
+data_wilayah["Cluster"] = kmeans.fit_predict(X_scaled)
 
-# Tabs
-tab1, tab2, tab3, tab4 = st.tabs(["Ringkasan", "Hasil Clustering", "Peta Geografis", "Data & Metodologi"])
+if len(data_wilayah) > jumlah_cluster:
+    nilai_silhouette = silhouette_score(
+        X_scaled,
+        data_wilayah["Cluster"]
+    )
+else:
+    nilai_silhouette = np.nan
+
+
+# =====================================================
+# PCA UNTUK VISUALISASI
+# =====================================================
+
+pca = PCA(n_components=2)
+hasil_pca = pca.fit_transform(X_scaled)
+
+data_wilayah["PCA 1"] = hasil_pca[:, 0]
+data_wilayah["PCA 2"] = hasil_pca[:, 1]
+
+
+# =====================================================
+# RINGKASAN
+# =====================================================
+
+st.divider()
+st.subheader("Ringkasan Hasil Clustering")
+
+c1, c2, c3 = st.columns(3)
+
+c1.metric(
+    "Jumlah Wilayah",
+    len(data_wilayah)
+)
+
+c2.metric(
+    "Jumlah Cluster",
+    jumlah_cluster
+)
+
+c3.metric(
+    "Silhouette Score",
+    f"{nilai_silhouette:.3f}"
+    if not np.isnan(nilai_silhouette)
+    else "Tidak tersedia"
+)
+
+
+# =====================================================
+# TAB HASIL
+# =====================================================
+
+tab1, tab2, tab3, tab4 = st.tabs([
+    "Hasil Clustering",
+    "Visualisasi",
+    "Peta Geografis",
+    "Data dan Metodologi"
+])
+
+
+# =====================================================
+# TAB 1: HASIL CLUSTERING
+# =====================================================
 
 with tab1:
-    st.subheader("Ringkasan dataset dan hasil analisis")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Kabupaten/kota", f"{agg['Kabupaten_Kota'].nunique()}")
-    c2.metric("Data bulanan", f"{len(df)}")
-    c3.metric("Jumlah cluster", "3")
-    c4.metric("Silhouette Score", f"{sil:.3f}" if not np.isnan(sil) else "Tidak tersedia")
-    st.caption("Silhouette Score mendekati 1 menunjukkan pemisahan cluster yang lebih baik; nilai perlu ditafsirkan bersama visualisasi dan konteks data.")
-    st.markdown("### Sebaran jumlah wilayah per cluster")
-    count_df = counts.rename("Jumlah wilayah").reset_index().rename(columns={"index": "Cluster"})
-    count_df["Cluster"] = count_df["Cluster"].astype(str).map(lambda x: f"Cluster {x}")
-    fig = px.bar(count_df, x="Cluster", y="Jumlah wilayah", color="Cluster",
-                 color_discrete_sequence=[COLORS[i] for i in sorted(counts.index)],
-                 text="Jumlah wilayah")
-    fig.update_layout(showlegend=False, yaxis_title="Jumlah kabupaten/kota")
-    st.plotly_chart(fig, use_container_width=True)
-    st.markdown("### Rata-rata karakteristik iklim seluruh wilayah")
-    metrics = st.columns(4)
-    for box, col in zip(metrics, FEATURES):
-        box.metric(LABELS[col], f"{overall[col]:.2f}")
-    st.markdown("### Ringkasan wilayah")
-    view = agg[["Kabupaten_Kota", "Cluster", "Profil"]].sort_values(["Cluster", "Kabupaten_Kota"])
-    st.dataframe(view, use_container_width=True, hide_index=True)
+
+    st.subheader("Hasil Pengelompokan Wilayah")
+
+    hasil = data_wilayah[
+        [kolom_wilayah] + fitur + ["Cluster"]
+    ].copy()
+
+    st.dataframe(
+        hasil.sort_values("Cluster"),
+        use_container_width=True
+    )
+
+    st.subheader("Jumlah Anggota Setiap Cluster")
+
+    jumlah = (
+        data_wilayah["Cluster"]
+        .value_counts()
+        .sort_index()
+        .reset_index()
+    )
+
+    jumlah.columns = ["Cluster", "Jumlah Wilayah"]
+
+    st.dataframe(
+        jumlah,
+        use_container_width=True
+    )
+
+    csv_hasil = hasil.to_csv(index=False).encode("utf-8")
+
+    st.download_button(
+        "Download Hasil Clustering CSV",
+        data=csv_hasil,
+        file_name="hasil_kmeans.csv",
+        mime="text/csv"
+    )
+
+
+# =====================================================
+# TAB 2: VISUALISASI
+# =====================================================
 
 with tab2:
-    st.subheader("Hasil K-Means Clustering (K = 3)")
-    st.write("Setiap wilayah direpresentasikan oleh rata-rata empat variabel iklim selama periode yang tersedia. "
-             "Standardisasi dilakukan agar perbedaan skala satuan tidak mendominasi perhitungan jarak.")
-    # Scatter PCA 2D untuk visualisasi multidimensi
-    from sklearn.decomposition import PCA
-    coords = PCA(n_components=2).fit_transform(X)
-    plot_df = agg.copy()
-    plot_df["Komponen 1"] = coords[:, 0]
-    plot_df["Komponen 2"] = coords[:, 1]
-    plot_df["Nama cluster"] = plot_df["Cluster"].map(lambda x: f"Cluster {x} — {profile_names[int(x)]}")
-    fig = px.scatter(plot_df, x="Komponen 1", y="Komponen 2", color="Nama cluster",
-                     color_discrete_map={f"Cluster {i} — {profile_names[i]}": COLORS[i] for i in range(3)},
-                     hover_name="Kabupaten_Kota", hover_data={"Cluster": True, "Komponen 1": False, "Komponen 2": False},
-                     text="Kabupaten_Kota", title="Visualisasi cluster menggunakan PCA")
-    fig.update_traces(textposition="top center")
-    st.plotly_chart(fig, use_container_width=True)
-    st.caption("PCA hanya memproyeksikan empat variabel ke dua dimensi untuk visualisasi; proses K-Means tetap menggunakan empat variabel yang distandardisasi.")
-    st.markdown("### Profil rata-rata setiap cluster")
-    prof_long = profile.reset_index().melt(id_vars="Cluster", var_name="Variabel", value_name="Rata-rata")
-    prof_long["Variabel"] = prof_long["Variabel"].map(LABELS)
-    prof_long["Cluster"] = prof_long["Cluster"].map(lambda x: f"Cluster {x}")
-    fig2 = px.bar(prof_long, x="Variabel", y="Rata-rata", color="Cluster", barmode="group",
-                  title="Perbandingan karakteristik iklim antarcluster")
-    st.plotly_chart(fig2, use_container_width=True)
-    st.markdown("### Interpretasi otomatis")
-    for cluster_id in sorted(profile.index):
-        row = profile.loc[cluster_id]
-        st.markdown(f"**Cluster {cluster_id} — {profile_names[int(cluster_id)]}** ({int(counts[cluster_id])} wilayah)")
-        st.write(explain_cluster(row, overall))
-        names = agg.loc[agg["Cluster"] == cluster_id, "Kabupaten_Kota"].tolist()
-        st.write("Wilayah: " + ", ".join(names) + ".")
-    st.markdown("### Tabel hasil pengelompokan")
-    st.dataframe(agg[["Kabupaten_Kota"] + FEATURES + ["Cluster", "Profil"]].sort_values("Cluster"),
-                 use_container_width=True, hide_index=True)
+
+    st.subheader("Visualisasi PCA")
+
+    fig_pca = px.scatter(
+        data_wilayah,
+        x="PCA 1",
+        y="PCA 2",
+        color=data_wilayah["Cluster"].astype(str),
+        hover_name=kolom_wilayah,
+        title="Visualisasi Hasil K-Means Clustering",
+        labels={"color": "Cluster"}
+    )
+
+    st.plotly_chart(
+        fig_pca,
+        use_container_width=True
+    )
+
+    st.subheader("Profil Rata-Rata Setiap Cluster")
+
+    profil = data_wilayah.groupby("Cluster")[fitur].mean()
+
+    st.dataframe(
+        profil,
+        use_container_width=True
+    )
+
+    fig_profil = px.bar(
+        profil.reset_index().melt(
+            id_vars="Cluster",
+            var_name="Variabel",
+            value_name="Nilai Rata-rata"
+        ),
+        x="Variabel",
+        y="Nilai Rata-rata",
+        color="Cluster",
+        barmode="group",
+        title="Perbandingan Karakteristik Cluster"
+    )
+
+    st.plotly_chart(
+        fig_profil,
+        use_container_width=True
+    )
+
+
+# =====================================================
+# TAB 3: PETA GEOGRAFIS
+# =====================================================
 
 with tab3:
-    st.subheader("Peta persebaran cluster kabupaten/kota")
-    if geojson_file is None:
-        st.warning("Untuk menampilkan peta polygon, unggah file GeoJSON batas administrasi kabupaten/kota Lampung melalui sidebar. "
-                   "Dataset CSV hanya memiliki titik koordinat, bukan geometri batas wilayah.")
-        if {"Latitude", "Longitude"}.issubset(df.columns):
-            coords_df = df.groupby("Kabupaten_Kota", as_index=False)[["Latitude", "Longitude"]].first()
-            coords_df = coords_df.merge(agg[["Kabupaten_Kota", "Cluster", "Profil"]], on="Kabupaten_Kota")
-            m = folium.Map(location=[-4.8, 105.0], zoom_start=8, tiles="CartoDB positron")
-            for _, r in coords_df.iterrows():
-                folium.CircleMarker([r["Latitude"], r["Longitude"]], radius=7,
-                    color=COLORS[int(r["Cluster"])], fill=True, fill_opacity=0.9,
-                    tooltip=f'{r["Kabupaten_Kota"]} • Cluster {r["Cluster"]}',
-                    popup=f'{r["Kabupaten_Kota"]}<br>Cluster {r["Cluster"]}<br>{r["Profil"]}').add_to(m)
-            st_folium(m, use_container_width=True, height=560)
-            st.caption("Tampilan sementara berupa marker koordinat dari CSV, bukan polygon batas wilayah.")
-    else:
-        try:
-            geo = json.load(geojson_file)
-            if geo.get("type") not in ["FeatureCollection", "Feature"]:
-                st.error("Format GeoJSON harus berupa FeatureCollection atau Feature.")
-                st.stop()
-            features = geo["features"] if geo["type"] == "FeatureCollection" else [geo]
-            props = sorted({k for f in features for k in (f.get("properties") or {}).keys()})
-            if not props:
-                st.error("GeoJSON tidak memiliki properti nama wilayah.")
-                st.stop()
-            name_prop = st.selectbox("Pilih properti GeoJSON yang berisi nama kabupaten/kota", props,
-                                     index=next((i for i,p in enumerate(props) if p.lower() in ["kabupaten", "kab_kota", "name", "nama", "shapeName".lower()]), 0))
-            lookup = {normalize_name(r["Kabupaten_Kota"]): r for _, r in agg.iterrows()}
-            matched = 0
-            for f in features:
-                props_f = f.setdefault("properties", {})
-                key = normalize_name(props_f.get(name_prop, ""))
-                result = lookup.get(key)
-                if result is None:
-                    # Coba pencocokan nama setelah normalisasi; tidak melakukan fuzzy match agar tidak salah wilayah.
-                    props_f["_cluster"] = -1
-                    props_f["_tooltip"] = str(props_f.get(name_prop, "Tidak cocok"))
-                else:
-                    matched += 1
-                    props_f["_cluster"] = int(result["Cluster"])
-                    props_f["_tooltip"] = f'{result["Kabupaten_Kota"]} | Cluster {result["Cluster"]} | {result["Profil"]}'
-            m = folium.Map(location=[-4.8, 105.0], zoom_start=8, tiles="CartoDB positron")
-            def style_fn(feature):
-                cid = feature["properties"].get("_cluster", -1)
-                return {"fillColor": COLORS.get(cid, "#BDBDBD"), "color": "#374151",
-                        "weight": 1, "fillOpacity": 0.68}
-            folium.GeoJson(geo, name="Cluster iklim",
-                style_function=style_fn,
-                tooltip=GeoJsonTooltip(fields=["_tooltip"], aliases=["Hasil:"], sticky=True)).add_to(m)
-            folium.LayerControl().add_to(m)
-            st_folium(m, use_container_width=True, height=600)
-            st.caption(f"Berhasil mencocokkan {matched} dari {len(features)} fitur GeoJSON dengan wilayah pada dataset.")
-            if matched < len(agg):
-                st.warning("Tidak semua wilayah berhasil dicocokkan. Periksa properti nama pada GeoJSON dan kesesuaian penamaan.")
-        except Exception as e:
-            st.error(f"GeoJSON tidak dapat dibaca: {e}")
-    st.markdown("### Legenda cluster")
-    for cid in sorted(profile.index):
-        st.markdown(f'<span style="display:inline-block;width:12px;height:12px;background:{COLORS[int(cid)]};border-radius:3px;margin-right:7px"></span> '
-                    f'**Cluster {cid}: {profile_names[int(cid)]}** — {int(counts[cid])} wilayah', unsafe_allow_html=True)
+
+    st.subheader("Peta Clustering Kabupaten/Kota Lampung")
+
+    try:
+
+        geojson = ambil_geojson()
+
+        lookup_cluster = dict(
+            zip(
+                data_wilayah["nama_normalisasi"],
+                data_wilayah["Cluster"]
+            )
+        )
+
+        warna = [
+            "#3182bd",
+            "#31a354",
+            "#de2d26",
+            "#756bb1",
+            "#fd8d3c",
+            "#636363",
+            "#e6550d",
+            "#969696"
+        ]
+
+        wilayah_cocok = set()
+
+        def style_function(feature):
+
+            nama = feature["properties"].get(
+                "nama_wilayah_aplikasi", ""
+            )
+
+            key = normalisasi_nama(nama)
+
+            cluster = lookup_cluster.get(key)
+
+            if cluster is None:
+                return {
+                    "fillColor": "#d9d9d9",
+                    "color": "black",
+                    "weight": 1,
+                    "fillOpacity": 0.25
+                }
+
+            wilayah_cocok.add(key)
+
+            return {
+                "fillColor": warna[int(cluster) % len(warna)],
+                "color": "black",
+                "weight": 1,
+                "fillOpacity": 0.7
+            }
+
+
+        m = folium.Map(
+            location=[-5.0, 105.0],
+            zoom_start=8,
+            tiles="CartoDB positron"
+        )
+
+        folium.GeoJson(
+            geojson,
+            name="Batas Kabupaten/Kota",
+            style_function=style_function,
+            tooltip=folium.GeoJsonTooltip(
+                fields=["nama_wilayah_aplikasi"],
+                aliases=["Wilayah:"]
+            )
+        ).add_to(m)
+
+        folium.LayerControl().add_to(m)
+
+        st_folium(
+            m,
+            width=None,
+            height=600,
+            returned_objects=[]
+        )
+
+        st.caption(
+            "Sumber batas wilayah: API Indonesia, "
+            "data GeoJSON CC BY 4.0. Geometri untuk visualisasi."
+        )
+
+        jumlah_cocok = len(wilayah_cocok)
+
+        st.write(
+            f"Wilayah yang berhasil dicocokkan dengan data: "
+            f"**{jumlah_cocok} dari 15**"
+        )
+
+        if jumlah_cocok < len(data_wilayah):
+
+            st.warning(
+                "Sebagian nama wilayah pada file belum cocok "
+                "dengan nama wilayah pada peta. Periksa penulisan "
+                "nama kabupaten/kota."
+            )
+
+    except Exception as e:
+
+        st.error(
+            "Peta gagal dimuat. Periksa koneksi internet "
+            f"atau ketersediaan sumber GeoJSON. Detail: {e}"
+        )
+
+
+# =====================================================
+# TAB 4: METODOLOGI
+# =====================================================
 
 with tab4:
-    st.subheader("Data dan metodologi")
-    st.markdown("**Alur pengolahan:**")
-    st.markdown("1. Membaca data CSV dan memeriksa kolom yang dibutuhkan.  \n"
-                "2. Mengelompokkan data bulanan berdasarkan kabupaten/kota dan menghitung rata-rata tiap variabel selama periode data.  \n"
-                "3. Melakukan standardisasi fitur menggunakan StandardScaler.  \n"
-                "4. Menjalankan K-Means dengan K = 3, random_state = 42, dan n_init = 20.  \n"
-                "5. Menghitung Silhouette Score sebagai salah satu ukuran evaluasi cluster.  \n"
-                "6. Menampilkan hasil dalam tabel, grafik, interpretasi, dan peta.")
-    st.markdown("**Variabel yang digunakan:**")
-    st.dataframe(pd.DataFrame({"Variabel": [LABELS[c] for c in FEATURES],
-                               "Kolom CSV": FEATURES}), use_container_width=True, hide_index=True)
-    st.markdown("**Catatan interpretasi:**")
-    st.info("Nomor cluster (0, 1, 2) merupakan label algoritma dan tidak memiliki urutan tingkat. Nama profil rendah/sedang/tinggi pada aplikasi ini hanya diurutkan berdasarkan rata-rata total curah hujan cluster. "
-            "Karakteristik kelembapan dan suhu tetap perlu diperiksa melalui tabel centroid.")
-    st.markdown("**Unduh hasil analisis**")
-    csv_bytes = agg.to_csv(index=False).encode("utf-8-sig")
-    st.download_button("Unduh hasil clustering (CSV)", data=csv_bytes,
-                       file_name="hasil_clustering_iklim_lampung.csv", mime="text/csv")
+
+    st.subheader("Metodologi Analisis")
+
+    st.markdown("""
+    **1. Input Data**
+
+    Pengguna mengunggah data dalam format CSV atau Excel.
+
+    **2. Seleksi Variabel**
+
+    Pengguna menentukan kolom wilayah dan variabel numerik
+    yang digunakan dalam proses clustering.
+
+    **3. Preprocessing**
+
+    Data dibersihkan dari nilai kosong dan nilai yang tidak valid.
+    Jika terdapat beberapa pengamatan dalam satu wilayah,
+    nilai variabel numerik dirata-ratakan.
+
+    **4. Standardisasi**
+
+    StandardScaler digunakan untuk menyamakan skala
+    antarvariabel.
+
+    **5. K-Means Clustering**
+
+    Algoritma K-Means mengelompokkan wilayah berdasarkan
+    kemiripan karakteristik variabel yang dipilih.
+
+    **6. Evaluasi**
+
+    Silhouette Score digunakan sebagai salah satu ukuran
+    evaluasi kualitas pengelompokan.
+
+    **7. Visualisasi**
+
+    Hasil ditampilkan dalam bentuk tabel, grafik PCA,
+    profil cluster, dan peta polygon.
+    """)
+
+    st.subheader("Variabel yang Digunakan")
+
+    for kolom in fitur:
+        st.write(f"- {kolom}")
+
+    st.write(
+        f"Jumlah cluster yang digunakan: **{jumlah_cluster}**"
+    )
+
+    st.write(
+        "Jumlah wilayah yang dianalisis: "
+        f"**{len(data_wilayah)}**"
+    )
+
+
+st.divider()
+
+st.caption(
+    "Aplikasi Tugas Besar Pemrograman | "
+    "Analisis K-Means Clustering"
+)
