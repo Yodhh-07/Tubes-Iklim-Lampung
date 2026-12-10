@@ -337,94 +337,141 @@ tab1, tab2, tab3, tab4 = st.tabs([
 # TAB 1: HASIL CLUSTERING
 # =====================================================
 
-with tab1:
 
-    st.subheader("Hasil Pengelompokan Wilayah")
+with tab1:
+    st.subheader("Hasil Pengelompokan K-Means")
 
     hasil = data_wilayah[
         [kolom_wilayah] + fitur + ["Cluster"]
     ].copy()
 
+    hasil["Kelompok"] = hasil["Cluster"].apply(
+        lambda x: f"Cluster {x + 1}"
+    )
+
     st.dataframe(
-        hasil.sort_values("Cluster"),
+        hasil.drop(columns=["Cluster"]).sort_values("Kelompok"),
         use_container_width=True
     )
 
-    st.subheader("Jumlah Anggota Setiap Cluster")
+    st.subheader("Anggota Setiap Cluster")
+
+    for cluster in sorted(data_wilayah["Cluster"].unique()):
+        anggota = data_wilayah[
+            data_wilayah["Cluster"] == cluster
+        ][kolom_wilayah].tolist()
+
+        with st.expander(
+            f"Cluster {cluster + 1} — {len(anggota)} wilayah"
+        ):
+            st.write(", ".join(anggota))
+
+    st.subheader("Jumlah Anggota Cluster")
 
     jumlah = (
         data_wilayah["Cluster"]
         .value_counts()
         .sort_index()
-        .reset_index()
+        .rename_axis("Cluster")
+        .reset_index(name="Jumlah Wilayah")
     )
 
-    jumlah.columns = ["Cluster", "Jumlah Wilayah"]
+    jumlah["Kelompok"] = jumlah["Cluster"].apply(
+        lambda x: f"Cluster {x + 1}"
+    )
 
-    st.dataframe(
+    fig_jumlah = px.bar(
         jumlah,
-        use_container_width=True
+        x="Kelompok",
+        y="Jumlah Wilayah",
+        text="Jumlah Wilayah",
+        title="Distribusi Jumlah Wilayah pada Setiap Cluster"
     )
 
-    csv_hasil = hasil.to_csv(index=False).encode("utf-8")
+    st.plotly_chart(fig_jumlah, use_container_width=True)
+
+    st.subheader("Karakteristik Setiap Cluster")
+
+    profil = data_wilayah.groupby("Cluster")[fitur].mean()
+    profil.index = [f"Cluster {i + 1}" for i in profil.index]
+
+    st.dataframe(profil, use_container_width=True)
 
     st.download_button(
-        "Download Hasil Clustering CSV",
-        data=csv_hasil,
-        file_name="hasil_kmeans.csv",
-        mime="text/csv"
+        "Download Hasil Clustering",
+        hasil.drop(columns=["Cluster"]).to_csv(index=False),
+        "hasil_clustering.csv",
+        "text/csv"
     )
+
 
 
 # =====================================================
 # TAB 2: VISUALISASI
 # =====================================================
 
-with tab2:
 
-    st.subheader("Visualisasi PCA")
+with tab2:
+    st.subheader("Visualisasi Hasil K-Means")
 
     fig_pca = px.scatter(
         data_wilayah,
         x="PCA 1",
         y="PCA 2",
-        color=data_wilayah["Cluster"].astype(str),
+        color=data_wilayah["Cluster"].apply(
+            lambda x: f"Cluster {x + 1}"
+        ),
         hover_name=kolom_wilayah,
-        title="Visualisasi Hasil K-Means Clustering",
-        labels={"color": "Cluster"}
+        hover_data=fitur,
+        title="Sebaran Kabupaten/Kota Berdasarkan Cluster",
+        labels={
+            "PCA 1": "Komponen Utama 1",
+            "PCA 2": "Komponen Utama 2",
+            "color": "Kelompok"
+        }
     )
 
-    st.plotly_chart(
-        fig_pca,
-        use_container_width=True
-    )
+    fig_pca.update_traces(marker=dict(size=13))
 
-    st.subheader("Profil Rata-Rata Setiap Cluster")
+    st.plotly_chart(fig_pca, use_container_width=True)
+
+    st.subheader("Perbandingan Karakteristik Cluster")
 
     profil = data_wilayah.groupby("Cluster")[fitur].mean()
+    profil.index = [f"Cluster {i + 1}" for i in profil.index]
 
-    st.dataframe(
-        profil,
-        use_container_width=True
+    profil_long = (
+        profil.reset_index()
+        .melt(
+            id_vars="Cluster",
+            var_name="Variabel",
+            value_name="Rata-rata"
+        )
     )
 
     fig_profil = px.bar(
-        profil.reset_index().melt(
-            id_vars="Cluster",
-            var_name="Variabel",
-            value_name="Nilai Rata-rata"
-        ),
+        profil_long,
         x="Variabel",
-        y="Nilai Rata-rata",
+        y="Rata-rata",
         color="Cluster",
         barmode="group",
-        title="Perbandingan Karakteristik Cluster"
+        title="Perbandingan Nilai Rata-rata Variabel"
     )
 
-    st.plotly_chart(
-        fig_profil,
-        use_container_width=True
-    )
+    st.plotly_chart(fig_profil, use_container_width=True)
+
+    st.subheader("Interpretasi Cluster")
+
+    rata_total = data_wilayah.groupby("Cluster")[fitur].mean()
+
+    for cluster, nilai in rata_total.iterrows():
+        st.markdown(f"**Cluster {cluster + 1}**")
+
+        for variabel in fitur:
+            st.write(
+                f"- {variabel}: {nilai[variabel]:.2f}"
+            )
+
 
 
 # =====================================================
