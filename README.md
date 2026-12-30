@@ -5,17 +5,6 @@
 - `requirements.txt`: daftar dependensi Python.
 - `Data_Iklim_Bulanan_Lampung_2024_2025.csv`: dataset awal.
 
-## Menjalankan di komputer
-1. Pastikan Python 3.10 atau lebih baru sudah terpasang.
-2. Ekstrak ZIP ini.
-3. Buka terminal pada folder hasil ekstrak.
-4. Buat virtual environment (opsional tetapi disarankan):
-   - Windows: `python -m venv .venv`
-   - Windows PowerShell: `.venv\Scripts\Activate.ps1`
-5. Instal dependensi: `pip install -r requirements.txt`
-6. Jalankan: `streamlit run app.py`
-7. Buka alamat lokal yang ditampilkan di terminal (biasanya http://localhost:8501).
-
 ## Peta polygon
 CSV yang diberikan berisi latitude dan longitude titik lokasi, bukan bentuk batas administrasi. Karena itu, untuk peta polygon:
 1. Siapkan file batas administrasi kabupaten/kota Provinsi Lampung dalam format GeoJSON.
